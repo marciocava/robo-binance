@@ -7,6 +7,10 @@ services:
     environment:
       BINANCE_TESTNET_KEY: ${BINANCE_TESTNET_KEY:-}
       BINANCE_TESTNET_SECRET: ${BINANCE_TESTNET_SECRET:-}
+      # spot (só compra) ou futuros (compra e vende a descoberto, com as chaves do Demo Trading)
+      ROBO_MERCADO: ${ROBO_MERCADO:-spot}
+      BINANCE_DEMO_KEY: ${BINANCE_DEMO_KEY:-}
+      BINANCE_DEMO_SECRET: ${BINANCE_DEMO_SECRET:-}
       ROBO_AUTO: ${ROBO_AUTO:-off}
       ROBO_TIMEFRAME: ${ROBO_TIMEFRAME:-1h}
       ROBO_ALVO_SR: ${ROBO_ALVO_SR:-on}

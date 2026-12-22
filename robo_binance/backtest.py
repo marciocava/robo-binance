@@ -1,16 +1,17 @@
-"""Backtest com os preços reais do BTC/USDT, taxas e deslize.
+"""Backtest com os preços reais do BTC/USDT, taxas, deslize e, em Futuros, o funding.
 
-Compra na abertura do candle seguinte ao sinal, uma operação por vez. Se stop e alvo
+Entra na abertura do candle seguinte ao sinal, uma operação por vez. Se stop e alvo
 cabem no mesmo candle, conta o stop. O stop móvel só anda com o candle fechado, como ao vivo."""
 
 import csv
 import io
 import zipfile
+from bisect import bisect_right
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from .strategy import CHANNEL, STEPS, Bar, Params, evaluate, from_klines, position_value, trailing_gain
+from .strategy import CHANNEL, STEPS, Bar, Params, best_gain, evaluate, from_klines, position_value, sign, trailing_gain
 
 # As versões são comparadas antes desta data; dela em diante é a prova. Não mude para "fazer passar".
 PROOF = datetime(2026, 1, 1, tzinfo=UTC)
@@ -19,6 +20,7 @@ MIN_TRADES = 30
 
 @dataclass(frozen=True)
 class Trade:
+    side: str
     entry_ts: datetime
     exit_ts: datetime
     entry: float
@@ -27,38 +29,70 @@ class Trade:
     result: float  # USDT, já com taxas
 
 
-def simulate(bars: list[Bar], i: int, sl: float, tp: float, p: Params, value: float) -> tuple[Trade, int] | None:
+class Funding:
+    """Taxa que comprados pagam a vendidos (ou o contrário, se negativa), em geral a cada 8 horas."""
+
+    def __init__(self, rates: list[tuple[datetime, float]]):
+        self.ts = [t for t, _ in rates]
+        self.total = [0.0]
+        for _, rate in rates:
+            self.total.append(self.total[-1] + rate)
+
+    def between(self, start: datetime, end: datetime) -> float:
+        """Soma das taxas cobradas depois de `start` e até `end`."""
+        return self.total[bisect_right(self.ts, end)] - self.total[bisect_right(self.ts, start)]
+
+
+NO_FUNDING = Funding([])
+
+
+def simulate(
+    bars: list[Bar], i: int, side: str, sl: float, tp: float, p: Params, value: float, funding: Funding = NO_FUNDING
+) -> tuple[Trade, int] | None:
     """Opera o sinal do candle i. Devolve a operação e o índice do candle de saída."""
     if i + 1 >= len(bars):
         return None
-    entry = bars[i + 1].open * (1 + p.slippage)
-    stop, target = entry * (1 - sl), entry * (1 + tp)
+    s = sign(side)
+    start = bars[i + 1]
+    entry = start.open * (1 + s * p.slippage)
+    stop, target = entry * (1 - s * sl), entry * (1 + s * tp)
     reason, best = "stop", 0.0
     for k in range(i + 1, len(bars)):
         b = bars[k]
-        if b.low <= stop:
-            price = min(b.open, stop) * (1 - p.slippage)  # abriu abaixo do stop: sai na abertura
-        elif b.high >= target:
-            price, reason = target, "alvo"
+        worst, top = (b.low, b.high) if s > 0 else (b.high, b.low)
+        if s * (worst - stop) <= 0:
+            price = min(b.open, stop) if s > 0 else max(b.open, stop)  # abriu além do stop: sai na abertura
+            price *= 1 - s * p.slippage
+        elif s * (top - target) >= 0:
+            price, reason = target * (1 - s * p.slippage if p.market_target else 1), "alvo"
         else:
             if p.trail:
-                best = max(best, b.high / bars[i + 1].open - 1)
+                best = max(best, best_gain(side, start.open, [b]))
                 gain = trailing_gain(best, sl)
-                if gain is not None and entry * (1 + gain) > stop:
-                    stop, reason = entry * (1 + gain), "stop móvel"
+                if gain is not None and s * (entry * (1 + s * gain) - stop) > 0:
+                    stop, reason = entry * (1 + s * gain), "stop móvel"
             continue
         qty = value / entry
-        result = qty * (price - entry) - p.fee * qty * (price + entry)
-        return Trade(bars[i + 1].ts, b.ts, entry, price, reason, result), k
+        result = s * qty * (price - entry) - p.fee * qty * (price + entry)
+        result -= s * value * funding.between(start.ts, b.ts)
+        return Trade(side, start.ts, b.ts, entry, price, reason, result), k
     return None  # ainda aberta no fim dos dados
 
 
-def run(bars: list[Bar], step: timedelta, p: Params, risk: float = 10, maximum: float = 1000) -> list[Trade]:
+def run(
+    bars: list[Bar],
+    step: timedelta,
+    p: Params,
+    risk: float = 10,
+    maximum: float = 1000,
+    funding: Funding = NO_FUNDING,
+) -> list[Trade]:
     trades, i = [], CHANNEL
     while i < len(bars):
         d = evaluate(bars, i, step, p)
         if d and d.accepted:
-            done = simulate(bars, i, d.sl, d.tp, p, position_value(d.sl, p, risk, maximum))
+            value = position_value(d.sl, p, risk, maximum)
+            done = simulate(bars, i, d.side, d.sl, d.tp, p, value, funding)
             if done is None:
                 break
             trades.append(done[0])
@@ -121,6 +155,29 @@ def read_files(folder: str) -> list[Bar]:
     return sorted({b.ts: b for b in from_klines(rows)}.values(), key=lambda b: b.ts)
 
 
+def read_funding(folder: str) -> list[tuple[datetime, float]]:
+    """Arquivos BTCUSDT-fundingRate-*.zip publicados pela Binance."""
+    rows = []
+    for path in sorted(Path(folder).glob("BTCUSDT-fundingRate-*.zip")):
+        with zipfile.ZipFile(path) as z, z.open(z.namelist()[0]) as f:
+            for r in csv.reader(io.TextIOWrapper(f, "utf-8")):
+                if r and r[0].isdigit():
+                    rows.append((datetime.fromtimestamp(int(r[0]) / 1000, UTC), float(r[2])))
+    return sorted(rows)
+
+
+def fill_funding(rates: list[tuple[datetime, float]], start: datetime, end: datetime) -> Funding:
+    """Completa os períodos sem dado com 0,01% a cada 8 horas, o valor de base da Binance."""
+    first = rates[0][0] if rates else end
+    last = rates[-1][0] if rates else end
+    gaps, t = [], start.replace(hour=0, minute=0, second=0, microsecond=0)
+    while t < end:
+        if t < first - timedelta(hours=1) or t > last + timedelta(hours=1):
+            gaps.append((t, 0.0001))
+        t += timedelta(hours=8)
+    return Funding(sorted([*rates, *gaps]))
+
+
 def variants(base: Params):
     for timeframe in STEPS:
         for levels in (True, False):
@@ -128,26 +185,34 @@ def variants(base: Params):
                 yield timeframe, replace(base, use_levels=levels, trail=trail)
 
 
-def report(bars: list[Bar], base: Params, risk: float, maximum: float) -> str:
-    def cell(s: dict) -> str:
+def report(bars: list[Bar], base: Params, risk: float, maximum: float, funding: Funding = NO_FUNDING) -> str:
+    def cell(trades: list[Trade]) -> str:
+        s = stats(trades)
         pf = "-" if s["profit_factor"] is None else f"{s['profit_factor']:.2f}"
-        return f"{s['trades']} | {s['wins']:.0%} | {s['result']:+.0f} | {pf} | {s['drawdown']:.0f}"
+        return f"{s['result']:+.0f} em {s['trades']} (fator {pf})"
 
+    sides = [("buy", "Compras")] + ([("sell", "Vendas")] if base.short else [])
+    columns = ["Candle", "Alvo no nível", "Stop móvel"]
+    columns += [f"{name} {period}" for _, name in sides for period in ("antes", "na prova")]
+    if base.short:
+        columns += ["Tudo antes", "Tudo na prova"]
     lines = [
-        f"BTC/USDT de {bars[0].ts:%d/%m/%Y} a {bars[-1].ts:%d/%m/%Y}. Valores em USDT, com taxa de {base.fee:.2%}"
-        f" por ordem. Risco de {risk:g} por operação, posição de até {maximum:g}.",
-        f"Prova: de {PROOF:%d/%m/%Y} em diante.",
+        f"BTC/USDT {'Futuros' if base.short else 'Spot'}, de {bars[0].ts:%d/%m/%Y} a {bars[-1].ts:%d/%m/%Y}."
+        f" Resultado em USDT, com taxa de {base.fee:.2%} por ordem{' e funding' if base.short else ''}."
+        f" Risco de {risk:g} por operação, posição de até {maximum:g}. Prova: de {PROOF:%d/%m/%Y} em diante.",
         "",
-        "| Candle | Alvo na resistência | Stop móvel | Op. antes | Acerto | Resultado | Fator | Pior queda"
-        " | Op. prova | Acerto | Resultado | Fator | Pior queda |",
-        "|" + "---|" * 13,
+        f"| {' | '.join(columns)} |",
+        "|" + "---|" * len(columns),
     ]
     series = {tf: resample(bars, step) for tf, step in STEPS.items()}
     for timeframe, p in variants(base):
-        trades = run(series[timeframe], STEPS[timeframe], p, risk, maximum)
-        before = stats([t for t in trades if t.entry_ts < PROOF])
-        proof = stats([t for t in trades if t.entry_ts >= PROOF])
-        flags = f"{'sim' if p.use_levels else 'não'} | {'sim' if p.trail else 'não'}"
-        lines.append(f"| {timeframe} | {flags} | {cell(before)} | {cell(proof)} |")
-    lines += ["", "Fator: total ganho dividido pelo total perdido. Abaixo de 1, a estratégia perde dinheiro."]
+        trades = run(series[timeframe], STEPS[timeframe], p, risk, maximum, funding)
+        before = [t for t in trades if t.entry_ts < PROOF]
+        proof = [t for t in trades if t.entry_ts >= PROOF]
+        cells = [timeframe, "sim" if p.use_levels else "não", "sim" if p.trail else "não"]
+        cells += [cell([t for t in part if t.side == side]) for side, _ in sides for part in (before, proof)]
+        if base.short:
+            cells += [cell(before), cell(proof)]
+        lines.append(f"| {' | '.join(cells)} |")
+    lines += ["", "Fator: total ganho dividido pelo total perdido. Abaixo de 1, perde dinheiro."]
     return "\n".join(lines)
