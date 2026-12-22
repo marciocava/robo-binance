@@ -8,11 +8,14 @@ import uuid
 from datetime import UTC, datetime, timedelta, timezone
 
 from .config import Settings
-from .exchange import ALIVE, QUOTE, Refused, SpotTestnet
+from .exchange import ALIVE, Broker, Refused
 from .store import Store
-from .strategy import HISTORY, STEPS, Bar, evaluate, position_value, trailing_gain
+from .strategy import HISTORY, STEPS, Bar, best_gain, evaluate, position_value, sign, trailing_gain
 
 log = logging.getLogger(__name__)
+
+OPPOSITE = {"buy": "sell", "sell": "buy"}
+SIDE_NAME = {"buy": "compra", "sell": "venda"}
 
 BRT = timezone(timedelta(hours=-3))
 MAX_SIGNAL_AGE = timedelta(seconds=90)  # sinal velho não vale mais
@@ -22,7 +25,7 @@ STOP_STEP = 0.0005  # só move o stop se ele andar pelo menos isto
 
 
 class Engine:
-    def __init__(self, cfg: Settings, store: Store, data, broker: SpotTestnet):
+    def __init__(self, cfg: Settings, store: Store, data, broker: Broker):
         self.cfg, self.store, self.data, self.broker = cfg, store, data, broker
         self.step_size = STEPS[cfg.timeframe]
         self.seen: datetime | None = None
@@ -64,11 +67,11 @@ class Engine:
             blocked = self._blocked(now)
             if blocked:
                 accepted, reason = False, blocked
-        self.store.add_decision(end, d.price, d.volume_ratio, accepted, reason)
-        log.info("rompimento em %.2f, volume %.1fx: %s", d.price, d.volume_ratio, reason)
+        self.store.add_decision(end, d.side, d.price, d.volume_ratio, accepted, reason)
+        log.info("sinal de %s em %.2f, volume %.1fx: %s", SIDE_NAME[d.side], d.price, d.volume_ratio, reason)
         if accepted:
             value = position_value(d.sl, self.cfg.params, self.cfg.risk, self.cfg.max_position)
-            self.enter(now, "rompimento", d.price, d.sl, d.tp, value)
+            self.enter(now, "rompimento", d.side, d.price, d.sl, d.tp, value)
 
     def _blocked(self, now: datetime) -> str | None:
         if not self.cfg.auto:
@@ -82,19 +85,21 @@ class Engine:
 
     # ---------------- entrada ----------------
 
-    def enter(self, now: datetime, strategy: str, ref: float, sl: float, tp: float, value: float) -> dict | None:
-        """Compra a mercado e protege. `ref` é o preço no mercado real."""
-        value = min(value, self.broker.balance(QUOTE) * 0.99)
-        qty = self.broker.round_qty(value / self.broker.price())
-        if value < self.broker.min_value() or qty <= 0:
-            log.warning("não entrei: %.2f USDT é menos que o mínimo da Binance", value)
+    def enter(
+        self, now: datetime, strategy: str, side: str, ref: float, sl: float, tp: float, value: float
+    ) -> dict | None:
+        """Entra a mercado e protege. `ref` é o preço no mercado real."""
+        price = self.broker.price()
+        qty = self.broker.round_qty(min(value, self.broker.balance() * 0.99) / price)
+        if qty <= 0 or qty * price < self.broker.min_value():
+            log.warning("não entrei: %.2f USDT é menos que o mínimo da Binance", qty * price)
             return None
-        trade = self.store.add_trade(now, uuid.uuid4().hex[:12], strategy, ref, sl, tp)
+        trade = self.store.add_trade(now, uuid.uuid4().hex[:12], strategy, side, ref, sl, tp)
         try:
-            self.broker.market_order("BUY", qty, self._id(trade, "e"))
+            self.broker.market_order(side, qty, self._id(trade, "e"))
         except Refused as e:
             self.store.update(trade, now, state="recusada", reason=str(e))
-            log.warning("compra recusada: %s", e)
+            log.warning("%s recusada: %s", SIDE_NAME[side], e)
             return trade
         self.manage(trade, now)
         return trade
@@ -115,80 +120,90 @@ class Engine:
         order = self.broker.order(self._id(trade, "e"))
         if order is None:
             if not self._settling(trade, now):
-                self.store.update(trade, now, state="recusada", reason="a compra não chegou à Binance")
+                self.store.update(trade, now, state="recusada", reason="a ordem não chegou à Binance")
             return
         if order["status"] in ALIVE:
             return
         if float(order["executedQty"]) <= 0:
-            self.store.update(trade, now, state="recusada", reason=f"compra não executada ({order['status']})")
+            self.store.update(trade, now, state="recusada", reason=f"ordem não executada ({order['status']})")
             return
         f = self.broker.fills(order, self.cfg.params.fee)
-        entry = f.value / f.qty
-        # A Testnet tem preço próprio: stop e alvo seguem a mesma distância percentual do mercado real.
+        entry, s = f.value / f.qty, sign(trade["side"])
+        # O ambiente de teste tem preço próprio: stop e alvo seguem a mesma distância percentual do mercado real.
         self.store.update(
             trade,
             now,
-            state="comprada",
+            state="aberta",
             qty=self.broker.round_qty(f.qty - f.fee_base),
             entry_price=entry,
             cost=f.value,
             fees=f.fee,
-            stop=entry * (1 - trade["sl"]),
-            target=entry * (1 + trade["tp"]),
+            stop=entry * (1 - s * trade["sl"]),
+            target=entry * (1 + s * trade["tp"]),
         )
-        log.info("comprei %.5f BTC a %.2f", f.qty, entry)
+        log.info("%s de %.5f BTC a %.2f", SIDE_NAME[trade["side"]], f.qty, entry)
         self._protect(trade, now)
 
-    def _on_comprada(self, trade: dict, now: datetime) -> None:
-        """Sem proteção confirmada: o último OCO pode ter chegado ou não."""
+    def _on_aberta(self, trade: dict, now: datetime) -> None:
+        """Sem proteção confirmada: a última enviada pode ter chegado ou não."""
         n = trade["protections"]
         if n:
-            order = self.broker.order(self._id(trade, f"s{n}"))
-            if order is not None and (order["status"] in ALIVE or float(order["executedQty"]) > 0):
+            stop = self.broker.leg(self._id(trade, f"s{n}"))
+            if stop is not None and (stop["status"] in ALIVE or float(stop["executedQty"]) > 0):
                 self.store.update(trade, now, state="protegida")
                 self._on_protegida(trade, now)
                 return
-            if order is None and self._settling(trade, now):
+            if stop is None and self._settling(trade, now):
                 return
         self._protect(trade, now)
 
     def _protect(self, trade: dict, now: datetime) -> None:
-        left = self._left(trade)
-        price = self.broker.price()
-        if not trade["stop"] < price < trade["target"]:
-            self._sell(trade, now, "stop" if price <= trade["stop"] else "alvo")
+        self._unprotect(trade)
+        left, price, s = self._left(trade), self.broker.price(), sign(trade["side"])
+        if s * (price - trade["stop"]) <= 0:
+            self._exit(trade, now, "stop")
+            return
+        if s * (trade["target"] - price) <= 0:
+            self._exit(trade, now, "alvo")
             return
         n = trade["protections"] + 1
         self.store.update(trade, now, protections=n)
+        ids = self._id(trade, f"s{n}"), self._id(trade, f"t{n}")
         try:
-            self.broker.protect(
-                left, trade["stop"], trade["target"], self._id(trade, f"s{n}"), self._id(trade, f"t{n}")
-            )
+            self.broker.protect(OPPOSITE[trade["side"]], left, trade["stop"], trade["target"], *ids)
         except Refused as e:
-            log.warning("a Binance recusou o stop e o alvo (%s): vendendo para não ficar sem proteção", e)
-            self._sell(trade, now, "sem proteção")
+            log.warning("a Binance recusou o stop e o alvo (%s): saindo para não ficar sem proteção", e)
+            self._exit(trade, now, "sem proteção")
             return
         self.store.update(trade, now, state="protegida")
         log.info("protegida: stop %.2f, alvo %.2f", trade["stop"], trade["target"])
 
+    def _unprotect(self, trade: dict) -> bool:
+        """Cancela stop e alvo. False se o stop já não estava aberto."""
+        n = trade["protections"]
+        return bool(n) and self.broker.unprotect(self._id(trade, f"s{n}"), self._id(trade, f"t{n}"))
+
     def _on_protegida(self, trade: dict, now: datetime) -> None:
         n = trade["protections"]
-        legs = {k: self.broker.order(self._id(trade, f"{k}{n}")) for k in ("s", "t")}
-        if not any(legs.values()):
-            # A Testnet é zerada cerca de uma vez por mês, e as ordens somem.
-            self.store.update(trade, now, state="perdida", reason="a Binance não tem mais as ordens (Testnet zerada?)")
-            log.warning("operação %s encerrada sem resultado: a Binance não tem mais as ordens", trade["id"])
-            return
-        if legs["s"] and legs["s"]["status"] == "FILLED":
-            moved = trade["stop"] > trade["entry_price"] * (1 - trade["sl"]) * 1.000001
+        stop, target = (self.broker.leg(self._id(trade, f"{k}{n}")) for k in ("s", "t"))
+        if stop and stop["status"] == "FILLED":
+            s = sign(trade["side"])
+            moved = s * (trade["stop"] / trade["entry_price"] - 1) > -trade["sl"] + 1e-6
             self._finish(trade, now, "stop móvel" if moved else "stop")
-        elif legs["t"] and legs["t"]["status"] == "FILLED":
+        elif target and target["status"] == "FILLED":
             self._finish(trade, now, "alvo")
-        elif any(o and o["status"] in ALIVE for o in legs.values()):
+        elif all(o and o["status"] in ALIVE for o in (stop, target)):
             if self.cfg.params.trail and trade["strategy"] != "teste":
                 self._trail(trade, now)
-        else:  # canceladas por fora, ou o robô parou no meio de uma troca de stop
-            self.store.update(trade, now, state="comprada")
+        elif self._settling(trade, now):
+            return  # em Futuros são duas ordens independentes: espera a situação assentar
+        elif stop is None and target is None:
+            # O ambiente de teste é zerado de tempos em tempos, e as ordens somem.
+            reason = "a Binance não tem mais as ordens (conta de teste zerada?)"
+            self.store.update(trade, now, state="perdida", reason=reason)
+            log.warning("operação %s encerrada sem resultado: %s", trade["id"], reason)
+        else:  # canceladas por fora, só uma chegou, ou o robô parou no meio de uma troca de stop
+            self.store.update(trade, now, state="aberta")
             self._protect(trade, now)
 
     def _trail(self, trade: dict, now: datetime) -> None:
@@ -200,76 +215,80 @@ class Engine:
         if not bars or bars[-1].ts + self.step_size != end:
             return
         self.trailed = end
-        highs = [b.high for b in bars if b.ts + self.step_size > since]
-        gain = trailing_gain(max(highs) / trade["ref_price"] - 1, trade["sl"]) if highs else None
+        bars = [b for b in bars if b.ts + self.step_size > since]
+        if not bars:
+            return
+        gain = trailing_gain(best_gain(trade["side"], trade["ref_price"], bars), trade["sl"])
         if gain is None:
             return
-        stop = trade["entry_price"] * (1 + gain)
-        if stop < trade["stop"] * (1 + STOP_STEP):
+        s = sign(trade["side"])
+        stop = trade["entry_price"] * (1 + s * gain)
+        if s * (stop - trade["stop"]) < STOP_STEP * trade["stop"]:
             return
         # Cancela e recoloca. Se cair no meio, a próxima volta vê a ordem cancelada e protege de novo.
-        if not self.broker.cancel(self._id(trade, f"s{trade['protections']}")):
+        if not self._unprotect(trade):
             return  # acabou de executar
-        self.store.update(trade, now, state="comprada", stop=stop)
+        self.store.update(trade, now, state="aberta", stop=stop)
         log.info("movendo o stop para %.2f", stop)
         self._protect(trade, now)
 
     # ---------------- saída ----------------
 
     def close(self, trade: dict, now: datetime, reason: str) -> None:
-        """Cancela a proteção e vende a mercado."""
+        """Cancela a proteção e sai a mercado."""
         if trade["state"] == "enviando":
             self._on_enviando(trade, now)
-        if trade["state"] in ("comprada", "protegida"):
-            self._sell(trade, now, reason)
+        if trade["state"] in ("aberta", "protegida"):
+            self._exit(trade, now, reason)
 
-    def _sell(self, trade: dict, now: datetime, reason: str) -> None:
-        self.store.update(trade, now, state="vendendo", reason=reason)
-        self._send_sale(trade, now)
+    def _exit(self, trade: dict, now: datetime, reason: str) -> None:
+        self.store.update(trade, now, state="saindo", reason=reason)
+        self._send_exit(trade, now)
 
-    def _send_sale(self, trade: dict, now: datetime) -> None:
-        if trade["protections"]:
-            self.broker.cancel(self._id(trade, f"s{trade['protections']}"))
+    def _send_exit(self, trade: dict, now: datetime) -> None:
+        self._unprotect(trade)
         left = self._left(trade)
-        if left * self.broker.price() < self.broker.min_value():
+        if left <= 0 or left * self.broker.price() < self.broker.min_exit():
             self._finish(trade, now, trade["reason"])
             return
         n = trade["sales"] + 1
         self.store.update(trade, now, sales=n)
         try:
-            self.broker.market_order("SELL", left, self._id(trade, f"x{n}"))
+            self.broker.market_order(OPPOSITE[trade["side"]], left, self._id(trade, f"x{n}"), closing=True)
         except Refused as e:
-            log.error("venda recusada, tento de novo em %d s: %s", SETTLE.seconds, e)
+            log.error("saída recusada, tento de novo em %d s: %s", SETTLE.seconds, e)
             return
-        self._on_vendendo(trade, now)
+        self._on_saindo(trade, now)
 
-    def _on_vendendo(self, trade: dict, now: datetime) -> None:
+    def _on_saindo(self, trade: dict, now: datetime) -> None:
         n = trade["sales"]
         order = self.broker.order(self._id(trade, f"x{n}")) if n else None
         if order is not None and order["status"] in ALIVE:
             return
         if order is None and n and self._settling(trade, now):
             return
-        self._send_sale(trade, now)  # vende o que sobrou; se não sobrou nada, encerra
+        self._send_exit(trade, now)  # sai do que sobrou; se não sobrou nada, encerra
 
-    def _sales(self, trade: dict) -> list[dict]:
-        """Todas as ordens de venda desta operação que executaram algo."""
-        ids = [f"{k}{n}" for n in range(1, trade["protections"] + 1) for k in ("s", "t")]
-        ids += [f"x{n}" for n in range(1, trade["sales"] + 1)]
-        orders = [self.broker.order(self._id(trade, i)) for i in ids]
+    def _exits(self, trade: dict) -> list[dict]:
+        """Todas as ordens de saída desta operação que executaram algo."""
+        legs = [f"{k}{n}" for n in range(1, trade["protections"] + 1) for k in ("s", "t")]
+        orders = [self.broker.leg(self._id(trade, i)) for i in legs]
+        orders += [self.broker.order(self._id(trade, f"x{n}")) for n in range(1, trade["sales"] + 1)]
         return [o for o in orders if o and float(o["executedQty"]) > 0]
 
     def _left(self, trade: dict) -> float:
-        return self.broker.round_qty(trade["qty"] - sum(float(o["executedQty"]) for o in self._sales(trade)))
+        return self.broker.round_qty(trade["qty"] - sum(float(o["executedQty"]) for o in self._exits(trade)))
 
     def _finish(self, trade: dict, now: datetime, reason: str) -> None:
+        self._unprotect(trade)  # em Futuros a outra ordem continuaria aberta e pegaria a próxima posição
         rate = self.cfg.params.fee
-        sales = [self.broker.fills(o, rate) for o in self._sales(trade)]
-        qty, value = sum(f.qty for f in sales), sum(f.value for f in sales)
-        # Se a Testnet cobrar menos que a conta real, desconta a taxa real: o placar não pode enganar.
-        fees = max(trade["fees"] + sum(f.fee for f in sales), rate * (trade["cost"] + value))
-        bought = trade["cost"] / trade["entry_price"]
-        result = value - trade["entry_price"] * min(qty, bought) - fees
+        exits = [self.broker.fills(o, rate) for o in self._exits(trade)]
+        qty, value = sum(f.qty for f in exits), sum(f.value for f in exits)
+        # Se o ambiente de teste cobrar menos que a conta real, desconta a taxa real: o placar não pode enganar.
+        fees = max(trade["fees"] + sum(f.fee for f in exits), rate * (trade["cost"] + value))
+        entered = trade["cost"] / trade["entry_price"]
+        gross = sign(trade["side"]) * (value - trade["entry_price"] * min(qty, entered))
+        result = gross - fees + self.broker.funding(datetime.fromisoformat(trade["created"]))
         self.store.update(
             trade,
             now,

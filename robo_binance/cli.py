@@ -1,10 +1,10 @@
-"""Linha de comando do robô. Só opera na Binance Spot Testnet (saldo fictício).
+"""Linha de comando do robô. Só opera com saldo fictício (Spot Testnet ou Futuros do Demo Trading).
 
 robo-binance run                         robô no ar (é o que o Coolify executa)
-robo-binance teste                       compra ~20 USDT, põe stop e alvo, cancela e vende
+robo-binance teste                       abre uma posição pequena, põe stop e alvo, cancela e fecha
 robo-binance status                      saldo, operação aberta e placar
-robo-binance fechar                      vende agora a posição aberta pelo robô
-robo-binance pausar / retomar            para ou libera novas compras
+robo-binance fechar                      fecha agora a posição aberta pelo robô
+robo-binance pausar / retomar            para ou libera novas entradas
 robo-binance backtest [--dias 1095]      testa as versões no histórico real
 """
 
@@ -19,8 +19,8 @@ from datetime import UTC, datetime, timedelta
 import ccxt
 
 from . import backtest, config
-from .engine import Engine
-from .exchange import BASE, QUOTE, MarketData, SpotTestnet
+from .engine import SIDE_NAME, Engine
+from .exchange import BROKERS, Broker, MarketData, funding_history
 from .store import Store
 
 log = logging.getLogger("robo_binance")
@@ -28,21 +28,25 @@ log = logging.getLogger("robo_binance")
 
 def run(cfg: config.Settings, store: Store, stop: threading.Event, every: float = 10) -> None:
     if not cfg.key or not cfg.secret:
-        log.warning("sem BINANCE_TESTNET_KEY e BINANCE_TESTNET_SECRET: robô ocioso")
+        log.warning("sem %s: robô ocioso", cfg.key_names)
         stop.wait()
         return
-    broker = SpotTestnet(cfg.key, cfg.secret)
+    broker = BROKERS[cfg.market](cfg.key, cfg.secret)
     engine = Engine(cfg, store, MarketData(cfg.data_url), broker)
+    for other in BROKERS.keys() - {cfg.market}:
+        if store.open_trade(other):
+            log.warning("há uma operação aberta em %s; ela só é acompanhada com ROBO_MERCADO=%s", other, other)
     connected, last_error = False, None
     while not stop.is_set():
         try:
             if not connected:
                 broker.connect()
                 log.info(
-                    "no ar na Testnet: ROBO_AUTO=%s, candle de %s, saldo de %.2f USDT",
+                    "no ar em %s: ROBO_AUTO=%s, candle de %s, saldo de %.2f USDT",
+                    broker.name,
                     "on" if cfg.auto else "off",
                     cfg.timeframe,
-                    broker.balance(QUOTE),
+                    broker.balance(),
                 )
                 connected = True
             with store.lock():
@@ -60,10 +64,14 @@ def test_trade(engine: Engine, store: Store, say=print, wait=time.sleep) -> bool
     if store.open_trade():
         say("PARADO: o robô já tem uma operação aberta. Veja com: robo-binance status")
         return False
-    price = engine.broker.price()
-    say(f"Testnet: saldo de {engine.broker.balance(QUOTE):.2f} USDT, BTC a {price:.2f}")
-    say("1/3 Comprando cerca de 20 USDT de BTC, com stop 2% abaixo e alvo 2% acima...")
-    trade = engine.enter(datetime.now(UTC), "teste", price, 0.02, 0.02, 20)
+    broker = engine.broker
+    price = broker.price()
+    say(f"{broker.name}: saldo de {broker.balance():.2f} USDT, BTC a {price:.2f}")
+    # Em Futuros testa a venda, que é o que o Spot não faz.
+    side = "sell" if engine.cfg.params.short else "buy"
+    value = max(20.0, broker.min_value() * 1.5)  # folga: o mínimo muda em cada mercado
+    say(f"1/3 Enviando {SIDE_NAME[side]} de cerca de {value:.0f} USDT de BTC, com stop e alvo a 2%...")
+    trade = engine.enter(datetime.now(UTC), "teste", side, price, 0.02, 0.02, value)
     for _ in range(10):
         if trade is None or trade["state"] != "enviando":
             break
@@ -72,36 +80,47 @@ def test_trade(engine: Engine, store: Store, say=print, wait=time.sleep) -> bool
     if trade is None or trade["state"] != "protegida":
         say(f"NÃO DEU: {trade['reason'] or trade['state'] if trade else 'saldo insuficiente'}")
         return False
-    say(f"    Comprado a {trade['entry_price']:.2f}; stop {trade['stop']:.2f} e alvo {trade['target']:.2f} na Binance")
+    say(f"    Entrada a {trade['entry_price']:.2f}; stop {trade['stop']:.2f} e alvo {trade['target']:.2f} na Binance")
     say("2/3 Esperando 5 segundos...")
     wait(5)
-    say("3/3 Cancelando a proteção e vendendo...")
+    say("3/3 Cancelando a proteção e fechando...")
     return close_trade(engine, trade, say, wait)
 
 
 def close_trade(engine: Engine, trade: dict, say=print, wait=time.sleep) -> bool:
     engine.close(trade, datetime.now(UTC), "fechada à mão")
     for _ in range(20):
-        if trade["state"] not in ("enviando", "vendendo"):
+        if trade["state"] not in ("enviando", "saindo"):
             break
         wait(2)
         engine.manage(trade, datetime.now(UTC))
     if trade["state"] != "fechada":
-        say(f"ATENÇÃO: não confirmei a venda (situação: {trade['state']}). O robô continua tentando.")
+        say(f"ATENÇÃO: não confirmei o fechamento (situação: {trade['state']}). O robô continua tentando.")
         return False
-    say(f"FUNCIONOU: vendido. Resultado {trade['result']:+.2f} USDT, com taxas da conta real.")
+    say(f"FUNCIONOU: posição fechada. Resultado {trade['result']:+.2f} USDT, com taxas da conta real.")
     return True
 
 
-def print_status(cfg: config.Settings, store: Store, broker: SpotTestnet) -> None:
+def print_status(cfg: config.Settings, store: Store, broker: Broker) -> None:
     paused = ", pausado" if store.get("pausado") == "sim" else ""
     print(f"ROBO_AUTO={'on' if cfg.auto else 'off'}{paused}, candle de {cfg.timeframe}")
-    print(f"Saldo livre na Testnet: {broker.balance(QUOTE):.2f} USDT e {broker.balance(BASE):.5f} BTC")
+    print(f"{broker.name}: saldo livre de {broker.balance():.2f} USDT")
     s = store.summary()
     print(f"Placar: {s['result']:+.2f} USDT em {s['trades']} operações, {s['wins']} com lucro")
     for t in store.recent():
         result = "" if t["result"] is None else f" {t['result']:+.2f} USDT"
-        print(f"  {t['created']} {t['strategy']} {t['state']}{result} {t['reason']}")
+        print(
+            f"  {t['created']} {t['market']} {t['strategy']} {SIDE_NAME[t['side']]} {t['state']}{result} {t['reason']}"
+        )
+
+
+def download_funding(start: datetime) -> list[tuple[datetime, float]]:
+    try:
+        rows = funding_history(int(start.timestamp() * 1000))
+    except ccxt.BaseError as e:
+        print(f"Sem o histórico de funding ({type(e).__name__}): usando 0,01% a cada 8 horas.", file=sys.stderr)
+        return []
+    return [(datetime.fromtimestamp(t / 1000, UTC), rate) for t, rate in rows]
 
 
 def main(argv=None) -> None:
@@ -113,7 +132,7 @@ def main(argv=None) -> None:
         sub.add_parser(name)
     bt = sub.add_parser("backtest")
     bt.add_argument("--dias", type=int, default=1095)
-    bt.add_argument("--arquivos", help="pasta com BTCUSDT-5m-*.zip, em vez de baixar pela API")
+    bt.add_argument("--arquivos", help="pasta com BTCUSDT-5m-*.zip e BTCUSDT-fundingRate-*.zip")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     cfg = config.load()
@@ -127,13 +146,17 @@ def main(argv=None) -> None:
             bars = backtest.download(MarketData(cfg.data_url), end - timedelta(days=args.dias), end)
         if not bars:
             sys.exit("Nenhum candle encontrado.")
-        print(backtest.report(bars, cfg.params, cfg.risk, cfg.max_position))
+        funding = backtest.NO_FUNDING
+        if cfg.market == "futuros":
+            rates = backtest.read_funding(args.arquivos) if args.arquivos else download_funding(bars[0].ts)
+            funding = backtest.fill_funding(rates, bars[0].ts, bars[-1].ts)
+        print(backtest.report(bars, cfg.params, cfg.risk, cfg.max_position, funding))
         return
 
-    store = Store(cfg.db_path)
+    store = Store(cfg.db_path, cfg.market)
     if args.cmd in ("pausar", "retomar"):
         store.put("pausado", "sim" if args.cmd == "pausar" else "nao")
-        print("Robô pausado: nenhuma compra nova." if args.cmd == "pausar" else "Robô liberado.")
+        print("Robô pausado: nenhuma entrada nova." if args.cmd == "pausar" else "Robô liberado.")
         return
     if args.cmd == "run":
         stop = threading.Event()
@@ -143,8 +166,8 @@ def main(argv=None) -> None:
         return
 
     if not cfg.key or not cfg.secret:
-        sys.exit("Faltam BINANCE_TESTNET_KEY e BINANCE_TESTNET_SECRET.")
-    broker = SpotTestnet(cfg.key, cfg.secret)
+        sys.exit(f"Faltam {cfg.key_names}.")
+    broker = BROKERS[cfg.market](cfg.key, cfg.secret)
     engine = Engine(cfg, store, None, broker)  # estes comandos não leem candles
     try:
         broker.connect()
