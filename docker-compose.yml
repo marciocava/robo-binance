@@ -1,0 +1,27 @@
+# Implantado pelo Coolify (Docker Compose, branch main). Não publica portas nem domínio.
+# As chaves vêm das Environment Variables do Coolify; nunca coloque aqui.
+services:
+  robo:
+    build: .
+    restart: unless-stopped
+    environment:
+      BINANCE_TESTNET_KEY: ${BINANCE_TESTNET_KEY:-}
+      BINANCE_TESTNET_SECRET: ${BINANCE_TESTNET_SECRET:-}
+      ROBO_AUTO: ${ROBO_AUTO:-off}
+      ROBO_TIMEFRAME: ${ROBO_TIMEFRAME:-1h}
+      ROBO_ALVO_SR: ${ROBO_ALVO_SR:-on}
+      ROBO_STOP_MOVEL: ${ROBO_STOP_MOVEL:-off}
+      ROBO_RISCO_USDT: ${ROBO_RISCO_USDT:-10}
+      ROBO_POSICAO_MAX_USDT: ${ROBO_POSICAO_MAX_USDT:-1000}
+      ROBO_PERDA_DIA_USDT: ${ROBO_PERDA_DIA_USDT:-30}
+      BINANCE_DADOS_URL: ${BINANCE_DADOS_URL:-https://api.binance.com}
+    volumes:
+      - robo-dados:/data
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 768m
+
+volumes:
+  robo-dados:
