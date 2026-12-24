@@ -5,7 +5,7 @@ WORKDIR /app
 
 COPY pyproject.toml /src/
 COPY robo_binance /src/robo_binance
-RUN pip install /src
+RUN pip install "/src[painel]"
 
 RUN useradd --create-home --uid 10001 app && mkdir /data && chown app /data
 USER app

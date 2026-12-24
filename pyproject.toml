@@ -10,7 +10,8 @@ requires-python = ">=3.11"
 dependencies = ["ccxt>=4.5.98,<5"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.6"]
+painel = ["psycopg[binary]>=3.2,<4"]
+dev = ["robo-binance[painel]", "pytest>=8", "ruff>=0.6"]
 
 [project.scripts]
 robo-binance = "robo_binance.cli:main"
