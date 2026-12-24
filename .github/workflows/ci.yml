@@ -8,6 +8,17 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: teste
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 20
+    env:
+      PGHOST: localhost
+      PGUSER: postgres
+      PGPASSWORD: teste
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -32,4 +43,11 @@ jobs:
           sleep 5
           docker compose logs robo | grep "robô ocioso"
           docker compose exec -T robo robo-binance pausar
+      - name: O painel sobe junto, e o coletor lê o banco do robô sem poder escrever
+        run: |
+          timeout 90 sh -c 'until docker compose logs painel-coletor | grep "banco do painel pronto"; do sleep 2; done'
+          timeout 90 sh -c 'until docker compose ps grafana | grep "(healthy)"; do sleep 2; done'
+          timeout 90 sh -c 'until docker compose exec -T painel-db psql -U painel -tc "SELECT paused FROM status" | grep t; do sleep 5; done'
+          ! docker compose exec -T painel-coletor touch /data/x
+          docker compose exec -T grafana wget -q -O - http://admin:admin@127.0.0.1:3000/api/dashboards/uid/robo-binance | grep -q "Robô de BTC"
           docker compose down -v

@@ -1,0 +1,18 @@
+apiVersion: 1
+
+datasources:
+  - name: Painel
+    uid: painel-db
+    type: grafana-postgresql-datasource
+    access: proxy
+    url: painel-db:5432
+    user: painel
+    isDefault: true
+    editable: false
+    jsonData:
+      database: painel
+      sslmode: disable
+      postgresVersion: 1700
+      maxOpenConns: 5
+    secureJsonData:
+      password: ${PAINEL_DB_PASSWORD}

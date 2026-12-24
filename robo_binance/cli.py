@@ -6,6 +6,7 @@ robo-binance status                      saldo, operação aberta e placar
 robo-binance fechar                      fecha agora a posição aberta pelo robô
 robo-binance pausar / retomar            para ou libera novas entradas
 robo-binance backtest [--dias 1095]      testa as versões no histórico real
+robo-binance painel                      coletor do painel do Grafana (só leitura)
 """
 
 import argparse
@@ -123,12 +124,19 @@ def download_funding(start: datetime) -> list[tuple[datetime, float]]:
     return [(datetime.fromtimestamp(t / 1000, UTC), rate) for t, rate in rows]
 
 
+def stop_on_signal() -> threading.Event:
+    stop = threading.Event()
+    for s in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(s, lambda *_: stop.set())
+    return stop
+
+
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(
         prog="robo-binance", description=__doc__, formatter_class=argparse.RawTextHelpFormatter
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
-    for name in ("run", "teste", "status", "fechar", "pausar", "retomar"):
+    for name in ("run", "teste", "status", "fechar", "pausar", "retomar", "painel"):
         sub.add_parser(name)
     bt = sub.add_parser("backtest")
     bt.add_argument("--dias", type=int, default=1095)
@@ -153,16 +161,19 @@ def main(argv=None) -> None:
         print(backtest.report(bars, cfg.params, cfg.risk, cfg.max_position, funding))
         return
 
+    if args.cmd == "painel":
+        from . import painel  # só este comando usa o Postgres
+
+        painel.run(cfg, stop_on_signal())
+        return
+
     store = Store(cfg.db_path, cfg.market)
     if args.cmd in ("pausar", "retomar"):
         store.put("pausado", "sim" if args.cmd == "pausar" else "nao")
         print("Robô pausado: nenhuma entrada nova." if args.cmd == "pausar" else "Robô liberado.")
         return
     if args.cmd == "run":
-        stop = threading.Event()
-        for s in (signal.SIGTERM, signal.SIGINT):
-            signal.signal(s, lambda *_: stop.set())
-        run(cfg, store, stop)
+        run(cfg, store, stop_on_signal())
         return
 
     if not cfg.key or not cfg.secret:

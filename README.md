@@ -80,7 +80,7 @@ Os candles são do mercado à vista nos dois casos. Para refazer: `robo-binance 
 1. Crie a chave em [testnet.binance.vision](https://testnet.binance.vision). Ela é só da Testnet; não use a chave da conta real.
 2. No projeto do robô: **New Resource > Public Repository**, `https://github.com/marciocava/robo-binance`, branch `main`.
 3. **Build strategy: Docker Compose** (não Railpack nem Nixpacks), arquivo `/docker-compose.yml`.
-4. Sem domínio e sem porta: o robô não recebe conexões. Se o Coolify gerar um domínio, apague.
+4. Só o serviço `grafana` tem domínio, gerado pelo Coolify. Os outros não recebem conexões: se aparecer domínio neles, apague.
 5. Em **Environment Variables**: `BINANCE_TESTNET_KEY` e `BINANCE_TESTNET_SECRET`. Deixe `ROBO_AUTO` em `off`.
 6. **Deploy**. O log deve mostrar "no ar em Spot Testnet" com o saldo.
 7. Em **Terminal**, rode `robo-binance teste`: compra cerca de 20 USDT, põe stop e alvo, cancela e vende.
@@ -101,6 +101,22 @@ Para voltar, `ROBO_MERCADO=spot`.
 
 Se a VPS não alcançar `api.binance.com`, use `BINANCE_DADOS_URL=https://data-api.binance.vision`.
 
+## Painel (Grafana)
+
+Mostra o placar, a operação aberta, o saldo, as compras e vendas no gráfico do BTC, a diferença entre o preço de teste
+e o real, e o motivo de cada entrada ou recusa. É independente do Grafana do robô de WIN/WDO.
+
+- **Endereço:** no Coolify, em **Links** do recurso (variável `SERVICE_URL_GRAFANA_3000`).
+- **Login:** usuário `admin`; a senha é a variável `SERVICE_PASSWORD_GRAFANA`, em Environment Variables.
+- **De onde vêm os dados:** o serviço `painel-coletor` lê a cada minuto o banco do robô (volume montado só para leitura),
+  o saldo e os preços, e grava em um Postgres próprio (`painel-db`). Ele não envia nem cancela ordens.
+- **Se o painel parar,** o robô continua operando; nenhum serviço do robô depende dele.
+- **Histórico:** os preços começam com os últimos 30 dias que a Binance tiver. O saldo só é guardado a partir da instalação.
+- **Memória:** até cerca de 900 MB a mais na VPS, somando os limites dos três serviços.
+
+Para mudar o painel, edite `grafana/build_dashboard.py` e rode `python grafana/build_dashboard.py`.
+Mudanças feitas na tela do Grafana não vão para o repositório.
+
 ## Comandos
 
 ```
@@ -109,6 +125,7 @@ robo-binance status             saldo, operação aberta e placar
 robo-binance fechar             fecha agora a posição do robô
 robo-binance pausar / retomar   para ou libera novas entradas
 robo-binance backtest           testa as versões no histórico
+robo-binance painel             coletor do painel (o Coolify já executa)
 ```
 
 ## Desenvolvimento
@@ -116,4 +133,5 @@ robo-binance backtest           testa as versões no histórico
 ```bash
 pip install -e ".[dev]"
 ruff check . && ruff format --check . && pytest
+# os testes do painel só rodam com um Postgres de teste (as tabelas são apagadas): PGHOST, PGUSER e PGPASSWORD
 ```

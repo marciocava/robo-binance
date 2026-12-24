@@ -1,4 +1,4 @@
-# Implantado pelo Coolify (Docker Compose, branch main). Não publica portas nem domínio.
+# Implantado pelo Coolify (Docker Compose, branch main). Só o Grafana tem endereço; nenhuma porta é publicada.
 # As chaves vêm das Environment Variables do Coolify; nunca coloque aqui.
 services:
   robo:
@@ -27,5 +27,79 @@ services:
           cpus: "0.5"
           memory: 768m
 
+  # Painel. Os três serviços abaixo só mostram informações: se pararem, o robô continua operando.
+  # O coletor lê o banco do robô (volume só de leitura), o saldo e os preços.
+  painel-coletor:
+    build: .
+    restart: unless-stopped
+    command: ["robo-binance", "painel"]
+    environment:
+      BINANCE_TESTNET_KEY: ${BINANCE_TESTNET_KEY:-}
+      BINANCE_TESTNET_SECRET: ${BINANCE_TESTNET_SECRET:-}
+      ROBO_MERCADO: ${ROBO_MERCADO:-spot}
+      BINANCE_DEMO_KEY: ${BINANCE_DEMO_KEY:-}
+      BINANCE_DEMO_SECRET: ${BINANCE_DEMO_SECRET:-}
+      ROBO_AUTO: ${ROBO_AUTO:-off}
+      ROBO_TIMEFRAME: ${ROBO_TIMEFRAME:-1h}
+      BINANCE_DADOS_URL: ${BINANCE_DADOS_URL:-https://api.binance.com}
+      PGHOST: painel-db
+      PGUSER: painel
+      PGPASSWORD: ${SERVICE_PASSWORD_PAINELDB:-painel}
+      PGDATABASE: painel
+    volumes:
+      - robo-dados:/data:ro
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 256m
+
+  painel-db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: painel
+      POSTGRES_PASSWORD: ${SERVICE_PASSWORD_PAINELDB:-painel}
+      POSTGRES_DB: painel
+    volumes:
+      - painel-dados:/var/lib/postgresql/data
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 256m
+
+  # O Coolify gera o endereço (SERVICE_URL_GRAFANA_3000) e a senha do usuário admin
+  # (SERVICE_PASSWORD_GRAFANA, em Environment Variables).
+  grafana:
+    build: ./grafana
+    restart: unless-stopped
+    environment:
+      - SERVICE_URL_GRAFANA_3000
+      - GF_SERVER_ROOT_URL=${SERVICE_URL_GRAFANA:-http://localhost:3000}
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=${SERVICE_PASSWORD_GRAFANA:-admin}
+      - GF_USERS_ALLOW_SIGN_UP=false
+      - GF_AUTH_ANONYMOUS_ENABLED=false
+      - GF_ANALYTICS_REPORTING_ENABLED=false
+      - GF_ANALYTICS_CHECK_FOR_UPDATES=false
+      - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/etc/grafana/dashboards/robo-binance.json
+      - GF_DATE_FORMATS_DEFAULT_TIMEZONE=America/Sao_Paulo
+      - PAINEL_DB_PASSWORD=${SERVICE_PASSWORD_PAINELDB:-painel}
+    volumes:
+      - grafana-dados:/var/lib/grafana
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 384m
+
 volumes:
   robo-dados:
+  painel-dados:
+  grafana-dados:
